@@ -1,0 +1,4 @@
+LIBRARY TartCameraSource
+EXPORTS
+    DllGetClassObject
+    DllCanUnloadNow

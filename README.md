@@ -120,6 +120,10 @@ For files, drag one or more Finder files or folders onto the running Tart window
 
 The clipboard installer, rollback procedure, and Mac build instructions are in the [native Windows integration guide](contrib/windows-integration/README.md).
 
+### Use the Anker webcam in Windows
+
+Open **Tart Camera** on the Mac and choose **Send Test Pattern**. Select **Tart Camera** in the Windows app to see the moving bars. Choose **Share Live Camera** on the Mac to switch to live video, and allow camera access when macOS asks. **Stop Sharing** disconnects the video feed. The virtual camera supplies 640 × 480 video at a nominal 15 fps over the VM’s paired private connection. See the [camera setup and removal guide](contrib/windows-integration/camera/README.md).
+
 ### Check the Windows integration
 
 - **Missing share.** If `Z:` is present, check the Mac mount, launcher arguments and shutdown/relaunch sequence. To find the current guest drive letter, run `Get-CimInstance Win32_LogicalDisk | Where-Object FileSystem -eq 'VirtIO-FS' | Select-Object DeviceID, VolumeName`. If no drive appears, run `Get-Service VirtioFsSvc` in Windows. This build uses the ARM64 VirtIO-FS driver, WinFsp and the automatic `VirtioFsSvc` service. The local capacity fix and vendor-service restore procedure are in `dist/windows-local/shared-folder-capacity/Recovery.md`.
