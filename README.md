@@ -112,11 +112,19 @@ $link.TargetPath = $target
 $link.Save()
 ```
 
+### Copy text and drag files into Windows
+
+For text, use **⌘C / ⌘V** in a Mac app and **Ctrl+C / Ctrl+V** in a Windows app. The local ARM64 SPICE agent handles long Unicode text through the native Tart console.
+
+For files, drag one or more Finder files or folders onto the running Tart window. A message at the top reports the result. Open **Windows Shared** on the Windows desktop or enter `Z:\Windows Shared` in Explorer to find the copies. Tart preserves folder contents and adds a number to duplicate names, such as `report 2.pdf`. To copy a file back to the Mac, paste it into the same folder from Windows and choose **Control → Show Windows Shared in Finder** on the Mac.
+
+The clipboard installer, rollback procedure, and Mac build instructions are in the [native Windows integration guide](contrib/windows-integration/README.md).
+
 ### Check the Windows integration
 
 - **Missing share.** If `Z:` is present, check the Mac mount, launcher arguments and shutdown/relaunch sequence. To find the current guest drive letter, run `Get-CimInstance Win32_LogicalDisk | Where-Object FileSystem -eq 'VirtIO-FS' | Select-Object DeviceID, VolumeName`. If no drive appears, run `Get-Service VirtioFsSvc` in Windows. This build uses the ARM64 VirtIO-FS driver, WinFsp and the automatic `VirtioFsSvc` service. The local capacity fix and vendor-service restore procedure are in `dist/windows-local/shared-folder-capacity/Recovery.md`.
 - **Display.** Resize the native Tart window or enter full screen after Windows sign-in. The patched display driver and logon helper on `win11-arm` apply the window size within a 32 MiB framebuffer. Setup and rollback are in `dist/windows-local/adaptive-display/README.md`. The guest display driver provides a 2D desktop.
-- **Clipboard.** Use **⌘C / ⌘V** in Mac apps and **Ctrl+C / Ctrl+V** in Windows for text. The native window uses the Windows SPICE service `vdservice`. Check it with `Get-Service vdservice`. If it has stopped, `Start-Service vdservice` in an elevated PowerShell window retries it. Test a short line of text in both directions. File transfers through the shared folders work independently of this service.
+- **Clipboard service.** Run `Get-Service vdservice` in Windows. If it has stopped, run `Start-Service vdservice` from an elevated PowerShell prompt. The integration guide covers verifying the patched agent and restoring the vendor version.
 
 ### Increase RAM or system disk size
 

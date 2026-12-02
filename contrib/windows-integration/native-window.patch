@@ -1,0 +1,883 @@
+diff --git a/Sources/tart/Commands/Run.swift b/Sources/tart/Commands/Run.swift
+index c241ddb..71fa468 100644
+--- a/Sources/tart/Commands/Run.swift
++++ b/Sources/tart/Commands/Run.swift
+@@ -87,6 +87,12 @@ struct Run: AsyncParsableCommand {
+   @Flag(help: ArgumentHelp("Force open a UI window, even when VNC is enabled.", visibility: .private))
+   var graphics: Bool = false
+ 
++  @Option(name: .customLong("windows-framebuffer-mib"), help: ArgumentHelp(
++    "Override the saved Windows framebuffer reservation for this run",
++    discussion: "Match the framebuffer reservation already configured in the guest's VirtIO display driver. This only limits automatic resizing in the Windows view. The default guest reservation is 16 MiB.",
++    valueName: "MiB"))
++  var windowsFramebufferMiB: Int?
++
+   @Flag(help: "Disable audio pass-through to host.")
+   var noAudio: Bool = false
+ 
+@@ -318,6 +324,10 @@ struct Run: AsyncParsableCommand {
+   #endif
+ 
+   mutating func validate() throws {
++    if let windowsFramebufferMiB, !WindowsDisplayRefit.framebufferRange.contains(windowsFramebufferMiB) {
++      throw ValidationError("--windows-framebuffer-mib must be between 16 and 512")
++    }
++
+     if vnc && vncExperimental {
+       throw ValidationError("--vnc and --vnc-experimental are mutually exclusive")
+     }
+@@ -415,7 +425,8 @@ struct Run: AsyncParsableCommand {
+       throw ValidationError("Disk format '\(vmConfig.diskFormat.rawValue)' is not supported on this system.")
+     }
+ 
+-    let storageLock = try FileLock(lockURL: Config().tartHomeDir)
++    let hostConfig = try Config()
++    let storageLock = try FileLock(lockURL: hostConfig.tartHomeDir)
+     try storageLock.lock()
+     // check if there is a running VM with the same MAC address
+     let hasRunningMACCollision = try localStorage.list().contains {
+@@ -463,11 +474,28 @@ struct Run: AsyncParsableCommand {
+     let additionalDisks = try additionalDisks()
+     defer { withExtendedLifetime(additionalDisks) {} }
+ 
++    let useVNCWithoutGraphics = (vnc || vncExperimental) && !graphics
++    let nativeWindows = vmConfig.os == .windows && !noGraphics && !useVNCWithoutGraphics
++    var sharingDevices = try directoryShares() + rosettaDirectoryShare()
++    let displayHint: WindowsDisplayHint? = if #available(macOS 14.0, *), nativeWindows, vmConfig.displayRefit != false {
++      WindowsDisplayHint.add(to: &sharingDevices, temporaryRoot: hostConfig.tartTmpDir)
++    } else {
++      nil
++    }
++    let dropDirectory = nativeWindows ? WindowsFileDrop.destination(in: sharingDevices) : nil
++    defer { displayHint?.close() }
++
++    func exitRun(_ status: Int32) -> Never {
++      displayHint?.close()
++      OTel.shared.flush()
++      Foundation.exit(status)
++    }
++
+     vm = try VM(
+       vmDir: vmDir,
+       network: userSpecifiedNetwork(vmDir: vmDir) ?? NetworkShared(),
+       additionalStorageDevices: additionalDisks.map(\.configuration),
+-      directorySharingDevices: directoryShares() + rosettaDirectoryShare(),
++      directorySharingDevices: sharingDevices,
+       serialPorts: serialPorts,
+       suspendable: suspendable,
+       nested: nested,
+@@ -587,16 +615,14 @@ struct Run: AsyncParsableCommand {
+           try vncImpl.stop()
+         }
+ 
+-        OTel.shared.flush()
+-        Foundation.exit(0)
++        exitRun(0)
+       } catch {
+         // Capture the error into OpenTelemetry
+         OpenTelemetry.instance.contextProvider.activeSpan?.recordException(error)
+ 
+         fputs("\(error)\n", stderr)
+ 
+-        OTel.shared.flush()
+-        Foundation.exit(1)
++        exitRun(1)
+       }
+     }
+ 
+@@ -629,15 +655,13 @@ struct Run: AsyncParsableCommand {
+             } else {
+               print(RuntimeError.SuspendFailed("this functionality is only supported on macOS 14 (Sonoma) or newer"))
+ 
+-              OTel.shared.flush()
+-              Foundation.exit(1)
++              exitRun(1)
+             }
+           #endif
+         } catch (let e) {
+           print(RuntimeError.SuspendFailed(e.localizedDescription))
+ 
+-          OTel.shared.flush()
+-          Foundation.exit(1)
++          exitRun(1)
+         }
+       }
+     }
+@@ -655,7 +679,6 @@ struct Run: AsyncParsableCommand {
+     }
+     sigusr2Src.activate()
+ 
+-    let useVNCWithoutGraphics = (vnc || vncExperimental) && !graphics
+     if noGraphics || useVNCWithoutGraphics {
+       // Enter the main event loop without bringing up any UI,
+       // waiting for the VM to exit.
+@@ -663,7 +686,7 @@ struct Run: AsyncParsableCommand {
+ 
+       NSApplication.shared.run()
+     } else {
+-      runUI(suspendable, captureSystemKeys)
++      runUI(suspendable, captureSystemKeys, displayHint: displayHint, dropDirectory: dropDirectory)
+     }
+   }
+ 
+@@ -815,9 +838,12 @@ struct Run: AsyncParsableCommand {
+     #endif
+   }
+ 
+-  private func runUI(_ suspendable: Bool, _ captureSystemKeys: Bool) {
++  private func runUI(_ suspendable: Bool, _ captureSystemKeys: Bool, displayHint: WindowsDisplayHint?, dropDirectory: URL?) {
+     MainApp.suspendable = suspendable
+     MainApp.capturesSystemKeys = captureSystemKeys
++    MainApp.windowsFramebufferMiB = windowsFramebufferMiB ?? vm!.config.windowsFramebufferMiB ?? WindowsDisplayRefit.defaultFramebufferMiB
++    MainApp.windowsDisplayHint = displayHint
++    MainApp.windowsDropDirectory = dropDirectory
+     MainApp.main()
+   }
+ }
+@@ -830,13 +856,28 @@ extension Run: MainThreadCommand {}
+ struct MainApp: App {
+   static var suspendable: Bool = false
+   static var capturesSystemKeys: Bool = false
++  static var windowsFramebufferMiB = WindowsDisplayRefit.defaultFramebufferMiB
++  static var windowsDisplayHint: WindowsDisplayHint?
++  static var windowsDropDirectory: URL?
+ 
+   @NSApplicationDelegateAdaptor private var appDelegate: AppDelegate
++  @StateObject private var fileDrop = WindowsFileDrop()
+ 
+   var body: some Scene {
++    let config = vm!.config
++    let framebufferMiB: Int? = if #available(macOS 14.0, *), config.os == .windows, config.displayRefit != false {
++      Self.windowsFramebufferMiB
++    } else {
++      nil
++    }
++    let initialSize = CGSize(width: config.display.width, height: config.display.height)
++    let minimumSize = framebufferMiB == nil ? initialSize : WindowsDisplayRefit.minimumSize
++
+     WindowGroup(vm!.name) {
+       Group {
+-        VMView(vm: vm!, capturesSystemKeys: MainApp.capturesSystemKeys).onAppear {
++        VMView(vm: vm!, capturesSystemKeys: MainApp.capturesSystemKeys,
++               windowsFramebufferMiB: framebufferMiB, displayHint: Self.windowsDisplayHint,
++               dropDirectory: Self.windowsDropDirectory, fileDrop: fileDrop).onAppear {
+           NSWindow.allowsAutomaticWindowTabbing = false
+         }.onDisappear {
+           let ret = kill(getpid(), MainApp.suspendable ? SIGUSR1 : SIGINT)
+@@ -848,13 +889,25 @@ struct MainApp: App {
+           }
+         }
+       }.frame(
+-        minWidth: CGFloat(vm!.config.display.width),
+-        idealWidth: CGFloat(vm!.config.display.width),
++        minWidth: minimumSize.width,
++        idealWidth: initialSize.width,
+         maxWidth: .infinity,
+-        minHeight: CGFloat(vm!.config.display.height),
+-        idealHeight: CGFloat(vm!.config.display.height),
++        minHeight: minimumSize.height,
++        idealHeight: initialSize.height,
+         maxHeight: .infinity
+       )
++      .overlay(alignment: .top) {
++        if let message = fileDrop.message {
++          Text(message)
++            .font(.callout)
++            .multilineTextAlignment(.center)
++            .lineLimit(3)
++            .padding(10)
++            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
++            .padding()
++            .allowsHitTesting(false)
++        }
++      }
+     }.commands {
+       // Remove some standard menu options
+       CommandGroup(replacing: .help, addition: {})
+@@ -866,6 +919,12 @@ struct MainApp: App {
+       // Replace some standard menu options
+       CommandGroup(replacing: .appInfo) { AboutTart(config: vm!.config) }
+       CommandMenu("Control") {
++        if let directory = Self.windowsDropDirectory {
++          Button("Show Windows Shared in Finder") {
++            NSWorkspace.shared.open(directory)
++          }
++          Divider()
++        }
+         Button("Start") {
+           ErrorReportingTask("Failed to start VM") { try await vm!.virtualMachine.start() }
+         }
+@@ -940,26 +999,44 @@ struct VMView: NSViewRepresentable {
+ 
+   @ObservedObject var vm: VM
+   var capturesSystemKeys: Bool
++  var windowsFramebufferMiB: Int?
++  var displayHint: WindowsDisplayHint?
++  var dropDirectory: URL?
++  var fileDrop: WindowsFileDrop
+ 
+   func makeNSView(context: Context) -> NSViewType {
+-    let machineView = VZVirtualMachineView()
+-
+-    machineView.capturesSystemKeys = capturesSystemKeys
+-
+-    // If not specified, enable automatic display
+-    // reconfiguration for guests that support it
+-    //
+-    // This is disabled for Linux because of poor HiDPI
+-    // support, which manifests in fonts being too small
+-    if #available(macOS 14.0, *), vm.config.displayRefit ?? (vm.config.os != .linux) {
+-      machineView.automaticallyReconfiguresDisplay = true
++    let machineView: VZVirtualMachineView
++    if #available(macOS 14.0, *), let windowsFramebufferMiB {
++      machineView = WindowsDisplayView(framebufferMiB: windowsFramebufferMiB, displayHint: displayHint)
++    } else if dropDirectory != nil {
++      machineView = WindowsFileDropView()
++    } else {
++      machineView = VZVirtualMachineView()
++      // Linux refit remains opt-in because guests often scale text poorly on HiDPI displays.
++      if #available(macOS 14.0, *), vm.config.displayRefit ?? (vm.config.os != .linux) {
++        machineView.automaticallyReconfiguresDisplay = true
++      }
+     }
+ 
++    if let dropDirectory, let dropView = machineView as? WindowsFileDropView {
++      dropView.enableFileDrop(fileDrop, to: dropDirectory)
++    }
++    machineView.capturesSystemKeys = capturesSystemKeys
+     return machineView
+   }
+ 
+   func updateNSView(_ nsView: NSViewType, context: Context) {
+-    nsView.virtualMachine = vm.virtualMachine
++    if #available(macOS 14.0, *), let windowsView = nsView as? WindowsDisplayView {
++      windowsView.attach(vm.virtualMachine)
++    } else {
++      nsView.virtualMachine = vm.virtualMachine
++    }
++  }
++
++  static func dismantleNSView(_ nsView: NSViewType, coordinator: Void) {
++    if #available(macOS 14.0, *), let windowsView = nsView as? WindowsDisplayView {
++      windowsView.detach()
++    }
+   }
+ }
+ 
+diff --git a/Sources/tart/Commands/Set.swift b/Sources/tart/Commands/Set.swift
+index 39025f8..5e3f000 100644
+--- a/Sources/tart/Commands/Set.swift
++++ b/Sources/tart/Commands/Set.swift
+@@ -20,6 +20,12 @@ struct Set: AsyncParsableCommand {
+   @Flag(inversion: .prefixedNo, help: ArgumentHelp("Whether to automatically reconfigure the VM's display to fit the window"))
+   var displayRefit: Bool? = nil
+ 
++  @Option(name: .customLong("windows-framebuffer-mib"), help: ArgumentHelp(
++    "Framebuffer reservation already configured in the Windows guest's VirtIO display driver",
++    discussion: "Sets the limit used by Tart's automatic Windows display resizing. The default driver reserves 16 MiB.",
++    valueName: "MiB"))
++  var windowsFramebufferMiB: Int?
++
+   @Flag(help: ArgumentHelp("Generate a new random MAC address for the VM."))
+   var randomMAC: Bool = false
+ 
+@@ -49,6 +55,16 @@ struct Set: AsyncParsableCommand {
+ 
+     var vmConfig = try VMConfig(fromURL: vmDir.configURL)
+ 
++    if let windowsFramebufferMiB {
++      guard vmConfig.os == .windows else {
++        throw ValidationError("--windows-framebuffer-mib can only be used with Windows VMs")
++      }
++      guard WindowsDisplayRefit.framebufferRange.contains(windowsFramebufferMiB) else {
++        throw ValidationError("--windows-framebuffer-mib must be between 16 and 512")
++      }
++      vmConfig.windowsFramebufferMiB = windowsFramebufferMiB
++    }
++
+     if let cpu = cpu {
+       try vmConfig.setCPU(cpuCount: Int(cpu))
+     }
+@@ -67,7 +83,9 @@ struct Set: AsyncParsableCommand {
+       vmConfig.display.unit = display.unit
+     }
+ 
+-    vmConfig.displayRefit = displayRefit
++    if displayRefit != nil || vmConfig.os != .windows {
++      vmConfig.displayRefit = displayRefit
++    }
+ 
+     if randomMAC {
+       vmConfig.macAddress = VZMACAddress.randomLocallyAdministered()
+diff --git a/Sources/tart/Platform/WindowsDisplayHint.swift b/Sources/tart/Platform/WindowsDisplayHint.swift
+new file mode 100644
+index 0000000..78d2701
+--- /dev/null
++++ b/Sources/tart/Platform/WindowsDisplayHint.swift
+@@ -0,0 +1,102 @@
++import CoreGraphics
++import Foundation
++import Virtualization
++
++final class WindowsDisplayHint {
++  private static let shareName = "TartDisplayHint"
++
++  private let directory: URL
++  private let file: URL
++  private var lock: FileLock?
++  private var requestedSize: CGSize?
++  private var publishedSize: CGSize?
++  private var pendingWrite: DispatchWorkItem?
++  private var reportedWriteError = false
++
++  static func add(to devices: inout [VZDirectorySharingDeviceConfiguration], temporaryRoot: URL) -> WindowsDisplayHint? {
++    let tag = VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag
++    let defaultDevice = devices.compactMap { $0 as? VZVirtioFileSystemDeviceConfiguration }.first { $0.tag == tag }
++    var directories: [String: VZSharedDirectory] = [:]
++    if let defaultDevice {
++      guard let namedShare = defaultDevice.share as? VZMultipleDirectoryShare,
++            !namedShare.directories.keys.contains(where: { $0.caseInsensitiveCompare(shareName) == .orderedSame }) else {
++        return nil
++      }
++      directories = namedShare.directories
++    }
++
++    do {
++      let hint = try WindowsDisplayHint(temporaryRoot: temporaryRoot)
++      directories[shareName] = VZSharedDirectory(url: hint.directory, readOnly: true)
++      let device = defaultDevice ?? VZVirtioFileSystemDeviceConfiguration(tag: tag)
++      device.share = VZMultipleDirectoryShare(directories: directories)
++      if defaultDevice == nil { devices.append(device) }
++      return hint
++    } catch {
++      fputs("Windows display hint unavailable: \(error)\n", stderr)
++      return nil
++    }
++  }
++
++  private init(temporaryRoot: URL) throws {
++    let name = "tart-display-\(UUID().uuidString)"
++    directory = temporaryRoot.appendingPathComponent(name, isDirectory: true)
++    file = directory.appendingPathComponent("size.txt")
++    // Move the initialized, locked directory into Tart's GC path in one step.
++    let staging = temporaryRoot.deletingLastPathComponent().appendingPathComponent(".\(name)", isDirectory: true)
++    let fileManager = FileManager.default
++    try fileManager.createDirectory(at: staging, withIntermediateDirectories: false,
++                                    attributes: [.posixPermissions: 0o700])
++    do {
++      let lock = try FileLock(lockURL: staging)
++      try lock.lock()
++      // Create the file before launching the VM. An empty file means the view has no size yet.
++      try Data().write(to: staging.appendingPathComponent(file.lastPathComponent), options: .atomic)
++      try fileManager.moveItem(at: staging, to: directory)
++      self.lock = lock
++    } catch {
++      try? fileManager.removeItem(at: staging)
++      throw error
++    }
++  }
++
++  deinit { close() }
++
++  // View updates and teardown run on the main queue, along with the VM.
++  func update(size: CGSize?) {
++    guard lock != nil, requestedSize != size else { return }
++    requestedSize = size
++    pendingWrite?.cancel()
++    pendingWrite = nil
++    guard publishedSize != size else { return }
++
++    let item = DispatchWorkItem { [weak self] in
++      self?.publish(size: size)
++    }
++    pendingWrite = item
++    DispatchQueue.main.asyncAfter(deadline: .now() + WindowsDisplayRefit.debounceDelay, execute: item)
++  }
++
++  private func publish(size: CGSize?) {
++    pendingWrite = nil
++    let line = size.map { "TART-DISPLAY/1 \(Int($0.width)) \(Int($0.height))\n" } ?? ""
++    do {
++      try Data(line.utf8).write(to: file, options: .atomic)
++      publishedSize = size
++    } catch {
++      requestedSize = publishedSize
++      if !reportedWriteError {
++        fputs("Windows display hint write failed: \(error)\n", stderr)
++        reportedWriteError = true
++      }
++    }
++  }
++
++  func close() {
++    pendingWrite?.cancel()
++    pendingWrite = nil
++    guard lock != nil else { return }
++    try? FileManager.default.removeItem(at: directory)
++    lock = nil
++  }
++}
+diff --git a/Sources/tart/Platform/WindowsDisplayRefit.swift b/Sources/tart/Platform/WindowsDisplayRefit.swift
+new file mode 100644
+index 0000000..86ef1d4
+--- /dev/null
++++ b/Sources/tart/Platform/WindowsDisplayRefit.swift
+@@ -0,0 +1,210 @@
++import Cocoa
++import Virtualization
++
++enum WindowsDisplayRefit {
++  static let minimumSize = CGSize(width: 640, height: 480)
++  static let defaultFramebufferMiB = 16
++  static let framebufferRange = 16...512
++  static let debounceDelay: DispatchTimeInterval = .milliseconds(250)
++
++  static func size(for backingSize: CGSize, framebufferMiB: Int) -> CGSize? {
++    guard backingSize.width.isFinite, backingSize.height.isFinite,
++          backingSize.width > 0, backingSize.height > 0 else {
++      return nil
++    }
++
++    // The VirtIO mode helper accepts signed 16-bit dimensions and the host needs a 16-byte row pitch.
++    let dimensionLimit = CGFloat(Int16.max)
++    let width = min(max(backingSize.width, minimumSize.width), dimensionLimit)
++    let height = min(max(backingSize.height, minimumSize.height), dimensionLimit)
++    let maximumPixels = framebufferMiB * 1024 * 1024 / 4
++    let scale = min(1, sqrt(CGFloat(maximumPixels) / (width * height)))
++
++    // Preserve aspect ratio when scaling down, with a final bound for unusually narrow or tall windows.
++    let boundedWidth = min(max(Int(width * scale), Int(minimumSize.width)), maximumPixels / Int(minimumSize.height))
++    let alignedWidth = boundedWidth / 4 * 4
++    let boundedHeight = min(max(Int(height * scale), Int(minimumSize.height)), maximumPixels / alignedWidth)
++    return CGSize(width: alignedWidth, height: boundedHeight)
++  }
++}
++
++@available(macOS 14.0, *)
++final class WindowsDisplayView: WindowsFileDropView, VZGraphicsDisplayObserver {
++  private struct RefitRequest {
++    let size: CGSize
++    let generation: UInt64
++    var submitted = false
++    var lastError: String?
++  }
++
++  private static let retryDelays: [DispatchTimeInterval] = [.milliseconds(650), .seconds(1), .milliseconds(1400)]
++  private static let finalAcknowledgmentDelay: DispatchTimeInterval = .milliseconds(750)
++
++  private let framebufferMiB: Int
++  private let displayHint: WindowsDisplayHint?
++  private var pendingRefit: DispatchWorkItem?
++  private var machineStateObserver: NSKeyValueObservation?
++  private weak var observedDisplay: VZGraphicsDisplay?
++  private var desiredSize: CGSize?
++  private var lastRequestedSize: CGSize?
++  private var generation: UInt64 = 0
++  private var activeRefit: RefitRequest?
++
++  init(framebufferMiB: Int, displayHint: WindowsDisplayHint?) {
++    self.framebufferMiB = framebufferMiB
++    self.displayHint = displayHint
++    super.init(frame: .zero)
++    automaticallyReconfiguresDisplay = false
++  }
++
++  @available(*, unavailable)
++  required init?(coder: NSCoder) {
++    fatalError("WindowsDisplayView does not support decoding")
++  }
++
++  func attach(_ machine: VZVirtualMachine) {
++    guard virtualMachine !== machine else { return }
++    detach()
++    virtualMachine = machine
++    machineStateObserver = machine.observe(\.state, options: [.initial, .new]) { [weak self] _, _ in
++      DispatchQueue.main.async { [weak self] in
++        self?.scheduleRefit()
++      }
++    }
++  }
++
++  func detach() {
++    machineStateObserver = nil
++    displayHint?.update(size: nil)
++    resetRefit()
++    virtualMachine = nil
++  }
++
++  override func setFrameSize(_ newSize: NSSize) {
++    let changed = frame.size != newSize
++    super.setFrameSize(newSize)
++    if changed { scheduleRefit() }
++  }
++
++  override func viewDidMoveToWindow() {
++    super.viewDidMoveToWindow()
++    scheduleRefit()
++  }
++
++  override func viewDidChangeBackingProperties() {
++    super.viewDidChangeBackingProperties()
++    scheduleRefit()
++  }
++
++  private func scheduleRefit() {
++    guard window != nil, let virtualMachine, virtualMachine.state == .running else {
++      displayHint?.update(size: nil)
++      resetRefit()
++      return
++    }
++
++    let targetSize = WindowsDisplayRefit.size(for: convertToBacking(bounds).size, framebufferMiB: framebufferMiB)
++    if let displayHint {
++      // The interactive Windows helper commits the mode. Host reconfiguration can invalidate its scanout.
++      displayHint.update(size: targetSize)
++      return
++    }
++    guard let display = virtualMachine.graphicsDevices.first?.displays.first,
++          let size = targetSize else {
++      resetRefit()
++      return
++    }
++
++    if observedDisplay !== display {
++      resetRefit()
++      observedDisplay = display
++      display.addObserver(self)
++    }
++
++    guard desiredSize != size else { return }
++    desiredSize = size
++    cancelRefit()
++
++    // When A is visible but B was requested, A must be sent again to supersede B.
++    guard display.sizeInPixels != size || (lastRequestedSize != nil && lastRequestedSize != size) else { return }
++    let targetGeneration = generation
++    activeRefit = RefitRequest(size: size, generation: targetGeneration)
++    enqueueRefit(after: WindowsDisplayRefit.debounceDelay) { view in
++      view.submitRefit(generation: targetGeneration, attempt: 0)
++    }
++  }
++
++  private func enqueueRefit(after delay: DispatchTimeInterval, _ action: @escaping (WindowsDisplayView) -> Void) {
++    pendingRefit?.cancel()
++    let refit = DispatchWorkItem { [weak self] in
++      guard let self else { return }
++      self.pendingRefit = nil
++      action(self)
++    }
++    pendingRefit = refit
++    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: refit)
++  }
++
++  private func cancelRefit() {
++    generation &+= 1
++    pendingRefit?.cancel()
++    pendingRefit = nil
++    activeRefit = nil
++  }
++
++  private func resetRefit() {
++    cancelRefit()
++    observedDisplay?.removeObserver(self)
++    observedDisplay = nil
++    desiredSize = nil
++    lastRequestedSize = nil
++  }
++
++  func displayDidEndReconfiguration(_ display: VZGraphicsDisplay) {
++    // Apple calls this on the VM's queue after frames have arrived at the requested size.
++    guard window != nil, virtualMachine?.state == .running, observedDisplay === display,
++          let request = activeRefit, request.submitted,
++          request.size == lastRequestedSize, request.size == display.sizeInPixels else { return }
++    cancelRefit()
++    defaultLogger.appendNewLine("Windows display confirmed \(Int(request.size.width))x\(Int(request.size.height))")
++  }
++
++  private func submitRefit(generation: UInt64, attempt: Int) {
++    guard let request = activeRefit, request.generation == generation,
++          window != nil, virtualMachine?.state == .running, let display = observedDisplay else { return }
++
++    let size = request.size
++    let description = "\(Int(size.width))x\(Int(size.height))"
++    if attempt == 0 {
++      defaultLogger.appendNewLine("Requesting Windows display size \(description)")
++    }
++
++    let previousRequest = lastRequestedSize
++    lastRequestedSize = size
++    activeRefit?.submitted = true
++    do {
++      try display.reconfigure(sizeInPixels: size)
++      activeRefit?.lastError = nil
++    } catch {
++      lastRequestedSize = previousRequest
++      activeRefit?.submitted = request.submitted
++      activeRefit?.lastError = String(describing: error)
++    }
++
++    // A matching notification during reconfigure can clear the request before it returns.
++    guard activeRefit?.generation == generation else { return }
++    if let delay = Self.retryDelays[safe: attempt] {
++      enqueueRefit(after: delay) { view in
++        view.submitRefit(generation: generation, attempt: attempt + 1)
++      }
++    } else {
++      enqueueRefit(after: Self.finalAcknowledgmentDelay) { view in
++        guard let pending = view.activeRefit, pending.generation == generation,
++              view.window != nil, view.virtualMachine?.state == .running else { return }
++        view.cancelRefit()
++        let detail = pending.lastError.map { ": \($0)" } ?? ""
++        fputs("Windows display did not confirm \(description) after \(attempt + 1) requests\(detail)\n", stderr)
++      }
++    }
++  }
++}
+diff --git a/Sources/tart/Platform/WindowsFileDrop.swift b/Sources/tart/Platform/WindowsFileDrop.swift
+new file mode 100644
+index 0000000..61bdeac
+--- /dev/null
++++ b/Sources/tart/Platform/WindowsFileDrop.swift
+@@ -0,0 +1,200 @@
++import Cocoa
++import Darwin
++import System
++import Virtualization
++
++@MainActor
++final class WindowsFileDrop: ObservableObject {
++  @Published private(set) var message: String?
++  private var copying = false
++  private var dismissMessage: DispatchWorkItem?
++
++  nonisolated static func destination(in devices: [VZDirectorySharingDeviceConfiguration]) -> URL? {
++    let tag = VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag
++    let device = devices.compactMap { $0 as? VZVirtioFileSystemDeviceConfiguration }.first { $0.tag == tag }
++    guard let share = device?.share as? VZMultipleDirectoryShare,
++          let directory = share.directories["Windows Shared"], !directory.isReadOnly, directory.url.isFileURL else {
++      return nil
++    }
++    return directory.url
++  }
++
++  var canAcceptDrop: Bool { !copying }
++
++  func copy(_ urls: [URL], to directory: URL) -> Bool {
++    guard canAcceptDrop, !urls.isEmpty else { return false }
++    copying = true
++    dismissMessage?.cancel()
++    message = "Copying to Windows Shared…"
++    Task { [weak self] in
++      let result = await Task.detached(priority: .userInitiated) {
++        WindowsFileCopies.copy(urls, to: directory)
++      }.value
++      self?.finish(result)
++    }
++    return true
++  }
++
++  private func finish(_ result: WindowsFileCopies.Result) {
++    copying = false
++    if let error = result.error {
++      message = result.copied == 0 ? error : "Copied \(result.copied). \(error)"
++    } else {
++      message = result.copied == 1 ? "Copied to Windows Shared" : "Copied \(result.copied) items to Windows Shared"
++    }
++    let item = DispatchWorkItem { [weak self] in self?.message = nil }
++    dismissMessage = item
++    DispatchQueue.main.asyncAfter(deadline: .now() + (result.error == nil ? 4 : 8), execute: item)
++  }
++}
++
++class WindowsFileDropView: VZVirtualMachineView {
++  private var fileDrop: WindowsFileDrop?
++  private var destination: URL?
++
++  func enableFileDrop(_ fileDrop: WindowsFileDrop, to directory: URL) {
++    self.fileDrop = fileDrop
++    destination = directory
++    registerForDraggedTypes([.fileURL])
++  }
++
++  override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
++    guard fileDrop?.canAcceptDrop == true, sender.draggingSourceOperationMask.contains(.copy),
++          sender.draggingPasteboard.availableType(from: [.fileURL]) != nil else { return [] }
++    return .copy
++  }
++
++  override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
++    draggingEntered(sender)
++  }
++
++  override func prepareForDragOperation(_ sender: any NSDraggingInfo) -> Bool {
++    draggingEntered(sender) == .copy
++  }
++
++  override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
++    guard draggingEntered(sender) == .copy, let fileDrop, let destination,
++          let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self],
++                                                           options: [.urlReadingFileURLsOnly: true]) as? [URL] else {
++      return false
++    }
++    return fileDrop.copy(urls, to: destination)
++  }
++}
++
++enum WindowsFileCopies {
++  struct Result {
++    var copied = 0
++    var error: String?
++  }
++
++  private enum CopyError: LocalizedError {
++    case invalidName(String)
++    case unsupportedItem(String)
++
++    var errorDescription: String? {
++      switch self {
++      case let .invalidName(name):
++        return "Windows can’t use the name “\(name)”."
++      case let .unsupportedItem(name):
++        return "“\(name)” must be a regular file or directory."
++      }
++    }
++  }
++
++  private static let sourceKeys: Swift.Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
++  private static let invalidCharacters = CharacterSet(charactersIn: "<>:\"/\\|?*")
++  private static let reservedNames = Swift.Set(["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"] +
++    ["COM", "LPT"].flatMap { prefix in "123456789¹²³".map { prefix + String($0) } })
++
++  static func copy(_ urls: [URL], to directory: URL) -> Result {
++    let manager = FileManager.default
++    let target = directory.resolvingSymlinksInPath()
++    let targetFD = open(target.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
++    guard targetFD >= 0 else { return Result(error: "Windows Shared is unavailable.") }
++    defer { close(targetFD) }
++
++    let temporary: URL
++    do {
++      temporary = try manager.url(for: .itemReplacementDirectory, in: .userDomainMask,
++                                  appropriateFor: target, create: true)
++    } catch {
++      return Result(error: "Couldn’t prepare Windows Shared for the copy. \(error.localizedDescription)")
++    }
++    defer { try? manager.removeItem(at: temporary) }
++
++    var result = Result()
++    for (index, source) in urls.enumerated() {
++      let accessing = source.startAccessingSecurityScopedResource()
++      defer { if accessing { source.stopAccessingSecurityScopedResource() } }
++
++      do {
++        guard source.isFileURL, ["", "localhost"].contains(source.host(percentEncoded: false) ?? "") else {
++          throw CocoaError(.fileReadUnsupportedScheme)
++        }
++        if try validate(source) {
++          var relationship = FileManager.URLRelationship.other
++          try manager.getRelationship(&relationship, ofDirectoryAt: source, toItemAt: target)
++          guard relationship == .other else { throw CocoaError(.fileWriteInvalidFileName) }
++          try manager.getRelationship(&relationship, ofDirectoryAt: source, toItemAt: temporary)
++          guard relationship == .other else { throw CocoaError(.fileWriteInvalidFileName) }
++          try validateContents(of: source, using: manager)
++        }
++
++        let staged = temporary.appendingPathComponent(String(index))
++        try manager.copyItem(at: source, to: staged)
++        try publish(staged, as: source, to: targetFD)
++        result.copied += 1
++      } catch {
++        result.error = result.error ?? "Couldn’t copy \(source.lastPathComponent). \(error.localizedDescription)"
++      }
++    }
++    return result
++  }
++
++  @discardableResult
++  private static func validate(_ url: URL) throws -> Bool {
++    let name = url.lastPathComponent
++    let stem = name.components(separatedBy: ".")[0].trimmingCharacters(in: CharacterSet(charactersIn: " "))
++    guard !name.isEmpty, name.last != ".", name.last != " ", name.utf16.count <= 255,
++          !name.unicodeScalars.contains(where: { $0.value < 32 || invalidCharacters.contains($0) }),
++          !reservedNames.contains(stem.uppercased()) else {
++      throw CopyError.invalidName(name)
++    }
++    let values = try url.resourceValues(forKeys: sourceKeys)
++    guard values.isSymbolicLink != true, values.isDirectory == true || values.isRegularFile == true else {
++      throw CopyError.unsupportedItem(name)
++    }
++    return values.isDirectory == true
++  }
++
++  private static func validateContents(of directory: URL, using manager: FileManager) throws {
++    var enumerationError: Error?
++    guard let children = manager.enumerator(at: directory, includingPropertiesForKeys: Array(sourceKeys),
++                                            options: [], errorHandler: { _, error in
++      enumerationError = error
++      return false
++    }) else {
++      throw CocoaError(.fileReadUnknown)
++    }
++    for case let child as URL in children {
++      try validate(child)
++    }
++    if let enumerationError {
++      throw enumerationError
++    }
++  }
++
++  private static func publish(_ staged: URL, as source: URL, to targetFD: Int32) throws {
++    let stem = source.deletingPathExtension().lastPathComponent
++    let suffix = source.pathExtension.isEmpty ? "" : ".\(source.pathExtension)"
++    var attempt = 1
++    while true {
++      let name = attempt == 1 ? source.lastPathComponent : "\(stem) \(attempt)\(suffix)"
++      if renameatx_np(AT_FDCWD, staged.path, targetFD, name, UInt32(RENAME_EXCL)) == 0 { return }
++      let error = Errno(rawValue: errno)
++      guard error == .fileExists else { throw error }
++      attempt += 1
++    }
++  }
++}
+diff --git a/Sources/tart/VMConfig.swift b/Sources/tart/VMConfig.swift
+index b1cd088..9cff4bf 100644
+--- a/Sources/tart/VMConfig.swift
++++ b/Sources/tart/VMConfig.swift
+@@ -33,6 +33,7 @@ enum CodingKeys: String, CodingKey {
+ 
+   // Windows-specific keys
+   case machineIdentifier
++  case windowsFramebufferMiB
+ }
+ 
+ struct VMDisplayConfig: Codable, Equatable {
+@@ -68,6 +69,7 @@ struct VMConfig: Codable {
+   var macAddress: VZMACAddress
+   var display: VMDisplayConfig = VMDisplayConfig()
+   var displayRefit: Bool?
++  var windowsFramebufferMiB: Int?
+   var diskFormat: DiskImageFormat = .raw
+ 
+   init(
+@@ -143,6 +145,13 @@ struct VMConfig: Codable {
+ 
+     display = try container.decodeIfPresent(VMDisplayConfig.self, forKey: .display) ?? VMDisplayConfig()
+     displayRefit = try container.decodeIfPresent(Bool.self, forKey: .displayRefit)
++    if os == .windows {
++      windowsFramebufferMiB = try container.decodeIfPresent(Int.self, forKey: .windowsFramebufferMiB)
++      if let windowsFramebufferMiB, !WindowsDisplayRefit.framebufferRange.contains(windowsFramebufferMiB) {
++        throw DecodingError.dataCorruptedError(forKey: .windowsFramebufferMiB, in: container,
++                                               debugDescription: "Windows framebuffer reservation must be between 16 and 512 MiB")
++      }
++    }
+     let diskFormatString = try container.decodeIfPresent(String.self, forKey: .diskFormat) ?? "raw"
+     diskFormat = DiskImageFormat(rawValue: diskFormatString) ?? .raw
+   }
+@@ -163,6 +172,7 @@ struct VMConfig: Codable {
+     if let displayRefit = displayRefit {
+       try container.encode(displayRefit, forKey: .displayRefit)
+     }
++    try container.encodeIfPresent(windowsFramebufferMiB, forKey: .windowsFramebufferMiB)
+     try container.encode(diskFormat.rawValue, forKey: .diskFormat)
+   }
+ 

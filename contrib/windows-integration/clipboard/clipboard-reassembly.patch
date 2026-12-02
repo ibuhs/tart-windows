@@ -1,0 +1,390 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b5970cc..c38d806 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -72,7 +72,13 @@ else(MSVC)
+     set(COMMSUPPW_LIBRARY)
+ endif(MSVC)
+ 
+-include_directories(common ${CMAKE_BINARY_DIR} spice-protocol spice-common)
++include_directories(${CMAKE_BINARY_DIR} spice-protocol spice-common)
++if(MSVC)
++    include_directories(common)
++else()
++    # Keep the legacy MSVC stdint.h out of the MinGW standard header search.
++    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-iquote${CMAKE_CURRENT_SOURCE_DIR}/common>")
++endif()
+ add_definitions(-DUNICODE -D_UNICODE -DOLDMSVCRT -DWINVER=0x0601)
+ 
+ add_executable(vdagent WIN32
+diff --git a/vdagent/display_configuration.cpp b/vdagent/display_configuration.cpp
+index fc308ce..42fa8e6 100644
+--- a/vdagent/display_configuration.cpp
++++ b/vdagent/display_configuration.cpp
+@@ -17,6 +17,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ 
+ #include "display_configuration.h"
+ #include <winternl.h>
++#include <new>
+ #include <spice/macros.h>
+ 
+ /* The following definitions and structures are taken
+diff --git a/vdagent/incoming_spice_messages.h b/vdagent/incoming_spice_messages.h
+new file mode 100644
+index 0000000..95d3d03
+--- /dev/null
++++ b/vdagent/incoming_spice_messages.h
+@@ -0,0 +1,88 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <utility>
++#include <vector>
++
++#include <spice/vd_agent.h>
++
++class IncomingSpiceMessages {
++public:
++    enum class Status { Ignored, InvalidProtocol, InvalidSize, Pending, Complete };
++
++    struct Result {
++        Status status;
++        uint32_t type = 0;
++        bool fragmented = false;
++        std::vector<uint8_t> bytes;
++    };
++
++    Result append(uint32_t port, const uint8_t* data, std::size_t size)
++    {
++        if (port != VDP_CLIENT_PORT && port != VDP_SERVER_PORT) {
++            return {Status::Ignored};
++        }
++        if (size == 0) {
++            return {Status::Ignored};
++        }
++
++        auto& incoming = messages_[port - VDP_CLIENT_PORT];
++        const bool fragmented = !incoming.bytes.empty();
++        if (incoming.expected && size > incoming.expected - incoming.bytes.size()) {
++            incoming = {};
++            return {Status::InvalidSize};
++        }
++
++        incoming.bytes.insert(incoming.bytes.end(), data, data + size);
++        if (!incoming.expected) {
++            if (incoming.bytes.size() < sizeof(VDAgentMessage)) {
++                return {Status::Pending};
++            }
++
++            VDAgentMessage header;
++            std::memcpy(&header, incoming.bytes.data(), sizeof(header));
++            if (header.protocol != VD_AGENT_PROTOCOL) {
++                incoming = {};
++                return {Status::InvalidProtocol};
++            }
++            if (header.size > max_payload_size) {
++                incoming = {};
++                return {Status::InvalidSize};
++            }
++
++            incoming.expected = sizeof(header) + header.size;
++            incoming.type = header.type;
++            if (incoming.bytes.size() > incoming.expected) {
++                incoming = {};
++                return {Status::InvalidSize};
++            }
++        }
++
++        if (incoming.bytes.size() != incoming.expected) {
++            return {Status::Pending, incoming.type, true};
++        }
++
++        Result result{Status::Complete, incoming.type, fragmented, std::move(incoming.bytes)};
++        incoming = {};
++        return result;
++    }
++
++    void clear()
++    {
++        messages_ = {};
++    }
++
++private:
++    static constexpr std::size_t max_payload_size = 100 * 1024 * 1024;
++    struct PartialMessage {
++        std::size_t expected = 0;
++        uint32_t type = 0;
++        std::vector<uint8_t> bytes;
++    };
++
++    std::array<PartialMessage, 2> messages_{};
++};
+diff --git a/vdagent/vdagent.cpp b/vdagent/vdagent.cpp
+index 7505db0..80eaf11 100644
+--- a/vdagent/vdagent.cpp
++++ b/vdagent/vdagent.cpp
+@@ -20,6 +20,7 @@
+ #include "display_setting.h"
+ #include "file_xfer.h"
+ #include "image.h"
++#include "incoming_spice_messages.h"
+ #undef max
+ #undef min
+ #include <spice/macros.h>
+@@ -38,6 +39,7 @@
+ #define VD_INPUT_INTERVAL_MS    20
+ #define VD_TIMER_ID             1
+ #define VD_CLIPBOARD_TIMEOUT_MS 3000
++#define VD_CLIPBOARD_MAX_PAYLOAD (100 * 1024 * 1024)
+ #define VD_CLIPBOARD_FORMAT_MAX_TYPES 16
+ 
+ // only in vista+, not yet in mingw
+@@ -119,7 +121,6 @@ private:
+     bool send_input();
+     void load_display_setting();
+     bool send_announce_capabilities(bool request);
+-    void cleanup_in_msg();
+     bool has_capability(unsigned int capability) const {
+         return VD_AGENT_HAS_CAPABILITY(_client_caps.begin(), _client_caps.size(),
+                                        capability);
+@@ -138,8 +139,7 @@ private:
+     DWORD _input_time;
+     HANDLE _control_event;
+     HANDLE _stop_event;
+-    VDAgentMessage* _in_msg;
+-    uint32_t _in_msg_pos;
++    IncomingSpiceMessages _incoming_messages;
+     bool _pending_input;
+     bool _running;
+     bool _session_is_locked;
+@@ -196,8 +196,6 @@ VDAgent::VDAgent()
+     , _input_time (0)
+     , _control_event (NULL)
+     , _stop_event (NULL)
+-    , _in_msg (NULL)
+-    , _in_msg_pos (0)
+     , _pending_input (false)
+     , _running (false)
+     , _session_is_locked (false)
+@@ -1162,26 +1160,18 @@ bool VDAgent::handle_max_clipboard(const VDAgentMaxClipboard *msg, uint32_t size
+ 
+ bool VDAgent::write_clipboard(VDAgentMessage* msg, uint32_t size)
+ {
+-    uint32_t pos = 0;
+-    bool ret = true;
+-
+     ASSERT(msg && size);
+-    //FIXME: do it smarter - no loop, no memcopy
+-    MutexLocker lock(_message_mutex);
+-    while (pos < size) {
+-        DWORD n = MIN(sizeof(VDIChunk) + size - pos, VD_AGENT_MAX_DATA_SIZE);
+-        VDIChunk* chunk = new_chunk(n);
+-        if (!chunk) {
+-            ret = false;
+-            break;
+-        }
+-        chunk->hdr.port = VDP_CLIENT_PORT;
+-        chunk->hdr.size = n - sizeof(VDIChunk);
+-        memcpy(chunk->data, (char*)msg + pos, n - sizeof(VDIChunk));
+-        enqueue_chunk(chunk);
+-        pos += (n - sizeof(VDIChunk));
++    // Follow the Linux agent's clipboard framing used by the native Tart host:
++    // one VDI header and a complete message on the client port.
++    VDIChunk* chunk = new_chunk(sizeof(VDIChunk) + size);
++    if (!chunk) {
++        return false;
+     }
+-    return ret;
++    chunk->hdr.port = VDP_CLIENT_PORT;
++    chunk->hdr.size = size;
++    memcpy(chunk->data, msg, size);
++    enqueue_chunk(chunk);
++    return true;
+ }
+ 
+ bool VDAgent::write_message(uint32_t type, uint32_t size = 0, void* data = NULL)
+@@ -1278,9 +1268,6 @@ void VDAgent::on_clipboard_request(UINT format)
+     if (_clipboard_tick) {
+         vd_printf("Clipboard wait timeout");
+         _clipboard_tick = 0;
+-    } else {
+-        // reset incoming message state only upon completion (even after timeout)
+-        cleanup_in_msg();
+     }
+ }
+ 
+@@ -1341,6 +1328,9 @@ bool VDAgent::handle_clipboard_request(const VDAgentClipboardRequest* clipboard_
+     long new_size = 0;
+     size_t len = 0;
+     VDAgentClipboard* clipboard = NULL;
++    bool sent;
++    const auto limit = _max_clipboard < 0 ? VD_CLIPBOARD_MAX_PAYLOAD
++                                          : MIN(_max_clipboard, VD_CLIPBOARD_MAX_PAYLOAD);
+ 
+     if (_clipboard_owner != owner_guest) {
+         vd_printf("Received clipboard request from client while clipboard is not owned by guest");
+@@ -1383,9 +1373,8 @@ bool VDAgent::handle_clipboard_request(const VDAgentClipboardRequest* clipboard_
+         vd_printf("clipboard is empty");
+         goto handle_clipboard_request_fail;
+     }
+-    if ((_max_clipboard != -1) && (new_size > _max_clipboard)) {
+-        vd_printf("clipboard is too large (%ld > %d), discarding",
+-                  new_size, _max_clipboard);
++    if (new_size > limit) {
++        vd_printf("Clipboard exceeded the negotiated size limit");
+         goto handle_clipboard_request_fail;
+     }
+ 
+@@ -1411,9 +1400,9 @@ bool VDAgent::handle_clipboard_request(const VDAgentClipboardRequest* clipboard_
+         break;
+     }
+     CloseClipboard();
+-    write_clipboard(msg, msg_size);
++    sent = write_clipboard(msg, msg_size);
+     delete[] (uint8_t *)msg;
+-    return true;
++    return sent;
+ 
+ handle_clipboard_request_fail:
+     if (clipboard_request->type == VD_AGENT_CLIPBOARD_UTF8_TEXT) {
+@@ -1586,7 +1575,7 @@ void VDAgent::dispatch_message(VDAgentMessage* msg, uint32_t port)
+     }
+     case VD_AGENT_CLIENT_DISCONNECTED:
+         vd_printf("Client disconnected, resetting agent state");
+-        cleanup_in_msg();
++        _incoming_messages.clear();
+         set_control_event(CONTROL_RESET);
+         break;
+     case VD_AGENT_MAX_CLIPBOARD:
+@@ -1623,7 +1612,11 @@ VOID VDAgent::read_completion(DWORD err, DWORD bytes, LPOVERLAPPED overlapped)
+             a->_running = false;
+             return;
+         }
+-    } else if (a->_read_pos == sizeof(VDIChunk) + chunk->hdr.size){
++        if (count == 0) {
++            a->_read_pos = 0;
++            count = sizeof(VDIChunk);
++        }
++    } else if (a->_read_pos == sizeof(VDIChunk) + chunk->hdr.size) {
+         a->handle_chunk(chunk);
+         count = sizeof(VDIChunk);
+         a->_read_pos = 0;
+@@ -1632,7 +1625,7 @@ VOID VDAgent::read_completion(DWORD err, DWORD bytes, LPOVERLAPPED overlapped)
+         count = sizeof(VDIChunk) + chunk->hdr.size - a->_read_pos;
+     }
+ 
+-    if (!ReadFileEx(a->_vio_serial, a->_read_buf + a->_read_pos, count, overlapped,
++    if (a->_running && !ReadFileEx(a->_vio_serial, a->_read_buf + a->_read_pos, count, overlapped,
+                     read_completion) && GetLastError() != ERROR_IO_PENDING) {
+         vd_printf("vio_serial read error %lu", GetLastError());
+         a->_running = false;
+@@ -1641,66 +1634,36 @@ VOID VDAgent::read_completion(DWORD err, DWORD bytes, LPOVERLAPPED overlapped)
+ 
+ void VDAgent::handle_chunk(const VDIChunk* chunk)
+ {
+-    //FIXME: currently assumes that multi-part msg arrives only from client port
+-    if (_in_msg_pos == 0 || chunk->hdr.port == VDP_SERVER_PORT) {
+-        // ignore the chunk if too short
+-        if (chunk->hdr.size < sizeof(VDAgentMessage)) {
+-            return;
+-        }
+-        VDAgentMessage* msg = (VDAgentMessage*)chunk->data;
+-        if (msg->protocol != VD_AGENT_PROTOCOL) {
+-            vd_printf("Invalid protocol %u", msg->protocol);
+-            _running = false;
+-            return;
+-        }
+-        uint32_t msg_size = sizeof(VDAgentMessage) + msg->size;
+-        if (chunk->hdr.size == msg_size) {
+-            // we got an entire message, handle it
+-            dispatch_message(msg, chunk->hdr.port);
+-            return;
+-        }
++    const auto port = chunk->hdr.port;
++    auto message = _incoming_messages.append(port, chunk->data, chunk->hdr.size);
+ 
+-        // got just the start, start to collapse all chunks into a
+-        // single buffer
+-        if (chunk->hdr.size >= msg_size) {
+-            vd_printf("Invalid VDAgentMessage message");
+-            _running = false;
+-            return;
++    switch (message.status) {
++    case IncomingSpiceMessages::Status::Ignored:
++        return;
++    case IncomingSpiceMessages::Status::InvalidProtocol:
++        // Do not log the apparent protocol value. It can be clipboard data.
++        vd_printf("Dropping chunk with an invalid message protocol, port %u", port);
++        return;
++    case IncomingSpiceMessages::Status::InvalidSize:
++        vd_printf("Dropping chunk with an invalid message size, port %u", port);
++        return;
++    case IncomingSpiceMessages::Status::Pending:
++        if (message.type == VD_AGENT_CLIPBOARD && _clipboard_tick) {
++            _clipboard_tick = GetTickCount();
+         }
+-        _in_msg = (VDAgentMessage*)new uint8_t[msg_size];
+-        memcpy(_in_msg, chunk->data, chunk->hdr.size);
+-        _in_msg_pos = chunk->hdr.size;
+         return;
++    case IncomingSpiceMessages::Status::Complete:
++        break;
+     }
+ 
+-    // the previous chunk was a partial message, so append this chunk to the previous chunk
+-    if (chunk->hdr.size > sizeof(VDAgentMessage) + _in_msg->size - _in_msg_pos) {
+-        vd_printf("Invalid VDAgentMessage message");
+-        _running = false;
++    if (message.fragmented && message.type == VD_AGENT_CLIPBOARD && !_clipboard_tick) {
++        vd_printf("Clipboard received but dropped due to timeout");
+         return;
+     }
+-
+-    memcpy((uint8_t*)_in_msg + _in_msg_pos, chunk->data, chunk->hdr.size);
+-    _in_msg_pos += chunk->hdr.size;
+-    // update clipboard tick on each clipboard chunk for timeout setting
+-    if (_in_msg->type == VD_AGENT_CLIPBOARD && _clipboard_tick) {
+-        _clipboard_tick = GetTickCount();
+-    }
+-    if (_in_msg_pos == sizeof(VDAgentMessage) + _in_msg->size) {
+-        if (_in_msg->type == VD_AGENT_CLIPBOARD && !_clipboard_tick) {
+-            vd_printf("Clipboard received but dropped due to timeout");
+-        } else {
+-            dispatch_message(_in_msg, 0);
+-        }
+-        cleanup_in_msg();
++    if (message.fragmented) {
++        vd_printf("Reassembled a multipart message on port %u", port);
+     }
+-}
+-
+-void VDAgent::cleanup_in_msg()
+-{
+-    _in_msg_pos = 0;
+-    delete[] (uint8_t *)_in_msg;
+-    _in_msg = NULL;
++    dispatch_message(reinterpret_cast<VDAgentMessage*>(message.bytes.data()), port);
+ }
+ 
+ void VDAgent::write_completion(DWORD err, DWORD bytes, LPOVERLAPPED overlapped)
+@@ -1722,13 +1685,15 @@ void VDAgent::write_completion(DWORD err, DWORD bytes, LPOVERLAPPED overlapped)
+     if (count == 0) {
+         a->_message_queue.pop();
+         a->_write_pos = 0;
+-        delete chunk;
++        delete[] reinterpret_cast<char*>(chunk);
+         if (!a->_message_queue.empty()) {
+             chunk = a->_message_queue.front();
+             count = sizeof(VDIChunk) + chunk->hdr.size;
+         }
+     }
+     if (count) {
++        // A VDI frame spans a byte stream. Keep each VirtIO driver write bounded.
++        count = MIN(count, VD_AGENT_MAX_DATA_SIZE);
+         if (!WriteFileEx(a->_vio_serial, (char*)chunk + a->_write_pos, count, overlapped,
+                          write_completion) && GetLastError() != ERROR_IO_PENDING) {
+             vd_printf("vio_serial write error %lu", GetLastError());
